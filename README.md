@@ -9,6 +9,13 @@ LeaseCanvas is a loopback-safe DHCP-style lease laboratory written in Go. It all
 - Relay affinity, pool generation, T1, T2, and expiry are persisted with the lease.
 - A reply is emitted only after the corresponding journal frame has been synced.
 - A truncated final frame is removed on reopen; corruption before the tail stops recovery.
+- A client DECLINE quarantines the reported resource for a bounded, absolute
+  deadline. The verdict is scoped to the resource and the rejected lease
+  generation: retransmissions never extend it, a late decline for an older
+  generation cannot touch a re-allocated address, and a voluntary RELEASE keeps
+  the address immediately reusable. Quarantine survives restarts and pool
+  configuration generations; once expired the resource returns only where the
+  current pool still permits it.
 
 The project is not a privileged DHCP daemon and never configures host interfaces. Its binary protocol is deliberately private (`LCV1`) and intended for closed loopback experiments.
 
@@ -47,9 +54,10 @@ The destination must not already exist, which prevents an accidental second migr
 ## Production packages
 
 - `internal/wire`: bounded binary codec, identities, relay hops, CRC.
-- `internal/pools`: IPv4 ranges, IPv6 prefix delegation, reservations, exclusions, ownership.
+- `internal/pools`: IPv4 ranges, IPv6 prefix delegation, reservations, exclusions, ownership, and quarantine-aware candidate selection.
 - `internal/relay`: hop validation, longest-prefix and circuit-aware pool selection.
 - `internal/leases`: lease generations, uniqueness indexes, offers and terminal transitions.
+- `internal/quarantine`: generation-scoped, time-bounded isolation of declined resources.
 - `internal/renew`: T1/T2/rebind decisions and absolute-expiry selection.
 - `internal/journal`: durable framed events, recovery, legacy reader and fault injection.
 - `internal/server`: journal-before-reply orchestration, UDP concurrency and sweeper.

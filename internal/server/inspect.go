@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"leasecanvas/internal/leases"
+	"leasecanvas/internal/quarantine"
 )
 
 type PoolStatus struct {
@@ -13,15 +14,17 @@ type PoolStatus struct {
 	Used              int    `json:"used"`
 	Active            int    `json:"active"`
 	Offered           int    `json:"offered"`
+	Quarantined       int    `json:"quarantined"`
 	ExpiredButIndexed int    `json:"expired_but_indexed"`
 }
 type Status struct {
-	At             time.Time    `json:"at"`
-	ServerID       string       `json:"server_id"`
-	PoolGeneration uint64       `json:"pool_generation"`
-	Leases         int          `json:"leases"`
-	Pools          []PoolStatus `json:"pools"`
-	Problems       []string     `json:"problems,omitempty"`
+	At             time.Time           `json:"at"`
+	ServerID       string              `json:"server_id"`
+	PoolGeneration uint64              `json:"pool_generation"`
+	Leases         int                 `json:"leases"`
+	Pools          []PoolStatus        `json:"pools"`
+	Quarantine     []quarantine.Record `json:"quarantine,omitempty"`
+	Problems       []string            `json:"problems,omitempty"`
 }
 
 func (s *Service) Status() Status {
@@ -35,6 +38,12 @@ func (s *Service) Status() Status {
 	for _, p := range s.pools.Pools() {
 		used, _ := s.pools.Capacity(p.ID)
 		byPool[p.ID] = &PoolStatus{PoolID: p.ID, Used: used}
+	}
+	activeQuarantine := s.quarantine.ActiveAt(now)
+	result.Quarantine = activeQuarantine
+	quarantinedByPool := map[string]int{}
+	for _, rec := range activeQuarantine {
+		quarantinedByPool[rec.PoolID]++
 	}
 	for _, l := range all {
 		p := byPool[l.PoolID]
@@ -64,6 +73,9 @@ func (s *Service) Status() Status {
 				result.Problems = append(result.Problems, fmt.Sprintf("lease %s claim belongs to %s", l.ID, owner))
 			}
 		}
+	}
+	for id, p := range byPool {
+		p.Quarantined = quarantinedByPool[id]
 	}
 	for _, p := range byPool {
 		if p.Used != p.Active+p.Offered {

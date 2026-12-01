@@ -19,6 +19,7 @@ import (
 
 	"leasecanvas/internal/leases"
 	"leasecanvas/internal/pools"
+	"leasecanvas/internal/quarantine"
 )
 
 var frameMagic = [4]byte{'L', 'C', 'J', '2'}
@@ -26,18 +27,20 @@ var frameMagic = [4]byte{'L', 'C', 'J', '2'}
 type EventKind string
 
 const (
-	LeaseApplied EventKind = "lease-applied"
-	PoolSnapshot EventKind = "pool-snapshot"
-	Checkpoint   EventKind = "checkpoint"
+	LeaseApplied      EventKind = "lease-applied"
+	PoolSnapshot      EventKind = "pool-snapshot"
+	Checkpoint        EventKind = "checkpoint"
+	QuarantineApplied EventKind = "quarantine-applied"
 )
 
 type Event struct {
-	Sequence uint64          `json:"sequence"`
-	Kind     EventKind       `json:"kind"`
-	At       time.Time       `json:"at"`
-	Lease    *leases.Lease   `json:"lease,omitempty"`
-	Pools    *pools.Snapshot `json:"pools,omitempty"`
-	Note     string          `json:"note,omitempty"`
+	Sequence   uint64             `json:"sequence"`
+	Kind       EventKind          `json:"kind"`
+	At         time.Time          `json:"at"`
+	Lease      *leases.Lease      `json:"lease,omitempty"`
+	Pools      *pools.Snapshot    `json:"pools,omitempty"`
+	Quarantine *quarantine.Record `json:"quarantine,omitempty"`
+	Note       string             `json:"note,omitempty"`
 }
 
 func (e Event) Validate() error {
@@ -53,6 +56,13 @@ func (e Event) Validate() error {
 			return errors.New("journal: lease event has no lease")
 		}
 		if err := e.Lease.Validate(); err != nil {
+			return err
+		}
+	case QuarantineApplied:
+		if e.Quarantine == nil {
+			return errors.New("journal: quarantine event has no record")
+		}
+		if err := e.Quarantine.Validate(); err != nil {
 			return err
 		}
 	case PoolSnapshot:

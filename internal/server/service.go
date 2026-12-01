@@ -17,6 +17,7 @@ import (
 	"leasecanvas/internal/journal"
 	"leasecanvas/internal/leases"
 	"leasecanvas/internal/pools"
+	"leasecanvas/internal/quarantine"
 	"leasecanvas/internal/relay"
 	"leasecanvas/internal/renew"
 	"leasecanvas/internal/wire"
@@ -33,6 +34,7 @@ type Config struct {
 	JournalPath       string       `json:"journal_path"`
 	OfferSeconds      int64        `json:"offer_seconds"`
 	SweepMilliseconds int64        `json:"sweep_milliseconds"`
+	QuarantineSeconds int64        `json:"quarantine_seconds"`
 	Pools             pools.Config `json:"pools"`
 }
 
@@ -60,6 +62,9 @@ func LoadConfig(path string) (Config, error) {
 	if c.SweepMilliseconds <= 0 {
 		c.SweepMilliseconds = 250
 	}
+	if c.QuarantineSeconds <= 0 {
+		c.QuarantineSeconds = 3600
+	}
 	return c, nil
 }
 
@@ -75,13 +80,14 @@ type Audit struct {
 }
 
 type Service struct {
-	mu     sync.Mutex
-	cfg    Config
-	clock  Clock
-	pools  *pools.Manager
-	leases *leases.Store
-	log    *journal.Log
-	audit  io.Writer
+	mu         sync.Mutex
+	cfg        Config
+	clock      Clock
+	pools      *pools.Manager
+	leases     *leases.Store
+	quarantine *quarantine.Registry
+	log        *journal.Log
+	audit      io.Writer
 }
 
 func Open(cfg Config, clock Clock, audit io.Writer) (*Service, journal.ScanResult, error) {
@@ -99,12 +105,34 @@ func Open(cfg Config, clock Clock, audit io.Writer) (*Service, journal.ScanResul
 	if err != nil {
 		return nil, scan, err
 	}
-	s := &Service{cfg: cfg, clock: clock, pools: pm, leases: leases.NewStore(), log: log, audit: audit}
+	s := &Service{cfg: cfg, clock: clock, pools: pm, leases: leases.NewStore(), quarantine: quarantine.NewRegistry(), log: log, audit: audit}
+	pm.SetQuarantineBlocker(func(poolID, resource string) bool {
+		return s.quarantine.IsBlocked(poolID, resource, clock.Now())
+	})
+	pm.SetQuarantineLister(func(poolID string) []string {
+		var out []string
+		for _, rec := range s.quarantine.ActiveAt(clock.Now()) {
+			if rec.PoolID == poolID {
+				out = append(out, rec.Resource)
+			}
+		}
+		return out
+	})
 	for _, event := range scan.Events {
-		if event.Kind == journal.LeaseApplied && event.Lease != nil {
-			if err := s.leases.Apply(*event.Lease); err != nil {
-				log.Close()
-				return nil, scan, fmt.Errorf("server: replay event %d: %w", event.Sequence, err)
+		switch event.Kind {
+		case journal.LeaseApplied:
+			if event.Lease != nil {
+				if err := s.leases.Apply(*event.Lease); err != nil {
+					log.Close()
+					return nil, scan, fmt.Errorf("server: replay event %d: %w", event.Sequence, err)
+				}
+			}
+		case journal.QuarantineApplied:
+			if event.Quarantine != nil {
+				if _, _, err := s.quarantine.Quarantine(*event.Quarantine); err != nil {
+					log.Close()
+					return nil, scan, fmt.Errorf("server: replay quarantine event %d: %w", event.Sequence, err)
+				}
 			}
 		}
 	}
@@ -120,6 +148,7 @@ func Open(cfg Config, clock Clock, audit io.Writer) (*Service, journal.ScanResul
 func (s *Service) Close() error                             { return s.log.Close() }
 func (s *Service) Store() *leases.Store                     { return s.leases }
 func (s *Service) Pools() *pools.Manager                    { return s.pools }
+func (s *Service) Quarantine() *quarantine.Registry         { return s.quarantine }
 func (s *Service) SetJournalFault(point journal.FaultPoint) { s.log.SetFault(point) }
 
 func (s *Service) writeAudit(a Audit) {
@@ -164,7 +193,7 @@ func (s *Service) Handle(m wire.Message, source netip.Addr) (wire.Message, error
 	case wire.Release:
 		return s.terminal(m, identity, leases.Released, "client release", now)
 	case wire.Decline:
-		return s.terminal(m, identity, leases.Declined, "client decline", now)
+		return s.decline(m, identity, now)
 	case wire.Inform:
 		r := wire.Reply(m, wire.Ack)
 		r.ServerID = s.cfg.ServerID
@@ -310,6 +339,89 @@ func (s *Service) terminal(m wire.Message, identity string, state leases.State, 
 	r.PoolID = current.PoolID
 	s.writeAudit(Audit{Type: m.Type.String(), Transaction: m.TransactionID, Outcome: string(state), LeaseID: next.ID, Resource: next.Resource})
 	return r, nil
+}
+
+// decline handles a client conflict report. Unlike a voluntary release, the
+// resource enters time-bounded quarantine scoped to the rejected lease
+// generation. A retransmitted decline for the same generation is acknowledged
+// without extending the window, and a decline for a lease that no longer
+// occupies the resource cannot quarantine an address already re-allocated.
+func (s *Service) decline(m wire.Message, identity string, now time.Time) (wire.Message, error) {
+	// Retransmitted decline: the first report already removed the lease from
+	// the identity index and wrote a generation-scoped quarantine record.
+	if declined, ok := s.leases.FindDeclined(identity, m.Requested); ok {
+		if _, quarantined := s.quarantine.Get(declined.PoolID, declined.Resource, declined.Generation); quarantined {
+			r := wire.Reply(m, wire.Ack)
+			r.ServerID = s.cfg.ServerID
+			r.Assigned = declined.Resource
+			r.PoolID = declined.PoolID
+			s.writeAudit(Audit{Type: m.Type.String(), Transaction: m.TransactionID, Outcome: "decline-retransmit", LeaseID: declined.ID, Resource: declined.Resource})
+			return r, nil
+		}
+	}
+	current, ok := s.leases.ByIdentity(identity)
+	if !ok {
+		return s.nak(m, errors.New("identity has no lease")), nil
+	}
+	if m.Requested != "" && m.Requested != current.Resource {
+		// A late decline names a resource this lease generation no longer
+		// holds. If the resource is currently occupied (for example already
+		// re-allocated to another lease), honoring the report would isolate an
+		// address in active use, so the late report is rejected.
+		if other, occupied := s.leases.ByResource(current.PoolID, m.Requested); occupied && other.Occupies(now) {
+			return s.nak(m, errors.New("decline targets a resource already re-allocated to another lease")), nil
+		}
+		return s.nak(m, errors.New("resource differs from active lease")), nil
+	}
+	if !current.Occupies(now) {
+		return s.nak(m, errors.New("lease no longer occupies the resource")), nil
+	}
+	next, err := leases.Terminal(current, leases.Declined, now, "client decline")
+	if err != nil {
+		return wire.Message{}, err
+	}
+	record := quarantine.Record{
+		PoolID:          current.PoolID,
+		Resource:        current.Resource,
+		LeaseGeneration: next.Generation,
+		PoolGeneration:  s.pools.Generation(),
+		Reason:          "client decline",
+		CreatedAt:       now,
+		ExpiresAt:       now.Add(time.Duration(s.cfg.QuarantineSeconds) * time.Second),
+	}
+	// Quarantine is committed before the terminal lease: if the decline
+	// survives a crash, its isolation verdict is guaranteed to survive too.
+	// An orphaned record from a crash between the two frames is detected on the
+	// retry and never appended twice; it only blocks conservatively until its
+	// deadline, never frees the resource early.
+	existing, alreadyQuarantined := s.quarantine.Get(record.PoolID, record.Resource, record.LeaseGeneration)
+	if alreadyQuarantined {
+		record = existing
+	} else if err := s.appendQuarantine(record, now); err != nil {
+		return s.nak(m, fmt.Errorf("durable quarantine failed: %w", err)), nil
+	}
+	if err := s.appendLease(next); err != nil {
+		return s.nak(m, fmt.Errorf("durable decline failed: %w", err)), nil
+	}
+	if err := s.pools.Release(current.PoolID, current.Resource, current.ID); err != nil {
+		return wire.Message{}, err
+	}
+	if err := s.leases.Apply(next); err != nil {
+		return wire.Message{}, err
+	}
+	if _, _, err := s.quarantine.Quarantine(record); err != nil {
+		return wire.Message{}, err
+	}
+	r := wire.Reply(m, wire.Ack)
+	r.ServerID = s.cfg.ServerID
+	r.Assigned = current.Resource
+	r.PoolID = current.PoolID
+	s.writeAudit(Audit{Type: m.Type.String(), Transaction: m.TransactionID, Outcome: string(leases.Declined), LeaseID: next.ID, Resource: next.Resource, Detail: record.ExpiresAt.Format(time.RFC3339)})
+	return r, nil
+}
+
+func (s *Service) appendQuarantine(rec quarantine.Record, now time.Time) error {
+	return s.log.Append(journal.Event{Kind: journal.QuarantineApplied, At: now, Quarantine: &rec})
 }
 
 func (s *Service) nak(m wire.Message, err error) wire.Message {

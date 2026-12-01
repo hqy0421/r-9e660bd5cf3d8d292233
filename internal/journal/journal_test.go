@@ -3,6 +3,7 @@ package journal
 import (
 	"leasecanvas/internal/leases"
 	"leasecanvas/internal/pools"
+	"leasecanvas/internal/quarantine"
 	"os"
 	"path/filepath"
 	"testing"
@@ -125,5 +126,37 @@ func TestLegacyReader(t *testing.T) {
 	rows, err := ReadLegacyV1(path)
 	if err != nil || len(rows) != 1 {
 		t.Fatalf("rows=%v err=%v", rows, err)
+	}
+}
+
+func TestQuarantineEventRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "q.lcj")
+	log, _, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Unix(2000, 0).UTC()
+	rec := quarantine.Record{PoolID: "p", Resource: "10.0.0.9", LeaseGeneration: 4, PoolGeneration: 2, CreatedAt: at, ExpiresAt: at.Add(time.Hour), Reason: "client decline"}
+	if err := log.Append(Event{Kind: QuarantineApplied, At: at, Quarantine: &rec}); err != nil {
+		t.Fatal(err)
+	}
+	log.Close()
+	scan, err := Scan(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(scan.Events) != 1 || scan.Events[0].Kind != QuarantineApplied {
+		t.Fatalf("scan=%#v", scan)
+	}
+	got := scan.Events[0].Quarantine
+	if got == nil || got.LeaseGeneration != 4 || got.Resource != "10.0.0.9" {
+		t.Fatalf("record=%#v", got)
+	}
+}
+
+func TestQuarantineEventRequiresRecord(t *testing.T) {
+	at := time.Unix(2000, 0).UTC()
+	if err := (Event{Sequence: 1, Kind: QuarantineApplied, At: at}).Validate(); err == nil {
+		t.Fatal("quarantine event without record accepted")
 	}
 }

@@ -216,7 +216,7 @@ func state(args []string, out, errOut io.Writer) error {
 		return err
 	}
 	defer svc.Close()
-	return writeJSON(out, map[string]any{"recovery": scan, "leases": svc.Store().List(), "pools": svc.Pools().Snapshot()})
+	return writeJSON(out, map[string]any{"recovery": scan, "leases": svc.Store().List(), "pools": svc.Pools().Snapshot(), "quarantine": svc.Quarantine().List()})
 }
 
 func migrateV1(args []string, out, errOut io.Writer) error {

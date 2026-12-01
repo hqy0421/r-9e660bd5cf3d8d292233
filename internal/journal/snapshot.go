@@ -15,20 +15,22 @@ import (
 
 	"leasecanvas/internal/leases"
 	"leasecanvas/internal/pools"
+	"leasecanvas/internal/quarantine"
 )
 
 var snapshotMagic = [4]byte{'L', 'C', 'S', '2'}
 
 type Snapshot struct {
-	Version      int             `json:"version"`
-	CreatedAt    time.Time       `json:"created_at"`
-	LastSequence uint64          `json:"last_sequence"`
-	Leases       leases.Snapshot `json:"leases"`
-	Pools        pools.Snapshot  `json:"pools"`
+	Version      int                 `json:"version"`
+	CreatedAt    time.Time           `json:"created_at"`
+	LastSequence uint64              `json:"last_sequence"`
+	Leases       leases.Snapshot     `json:"leases"`
+	Pools        pools.Snapshot      `json:"pools"`
+	Quarantine   quarantine.Snapshot `json:"quarantine"`
 }
 
 func (s Snapshot) Validate() error {
-	if s.Version != 2 {
+	if s.Version != 2 && s.Version != 3 {
 		return fmt.Errorf("journal: unsupported snapshot version %d", s.Version)
 	}
 	if s.CreatedAt.IsZero() {
@@ -43,6 +45,16 @@ func (s Snapshot) Validate() error {
 			return fmt.Errorf("journal: snapshot repeats lease %s", l.ID)
 		}
 		seen[l.ID] = struct{}{}
+	}
+	seenRecords := map[string]struct{}{}
+	for _, rec := range s.Quarantine.Records {
+		if err := rec.Validate(); err != nil {
+			return fmt.Errorf("journal: snapshot quarantine record: %w", err)
+		}
+		if _, ok := seenRecords[rec.Key()]; ok {
+			return fmt.Errorf("journal: snapshot repeats quarantine record %s", rec.Key())
+		}
+		seenRecords[rec.Key()] = struct{}{}
 	}
 	return nil
 }

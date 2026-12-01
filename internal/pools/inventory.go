@@ -16,6 +16,7 @@ type Inventory struct {
 	Used          uint64   `json:"used"`
 	Reserved      uint64   `json:"reserved"`
 	Excluded      uint64   `json:"excluded"`
+	Quarantined   uint64   `json:"quarantined"`
 	Available     uint64   `json:"available"`
 	Utilization   float64  `json:"utilization"`
 	LargestFree   uint64   `json:"largest_free_run,omitempty"`
@@ -77,6 +78,16 @@ func (m *Manager) Inventory(poolID string) (Inventory, error) {
 	for resource := range p.Excluded {
 		unavailable[resource] = struct{}{}
 	}
+	var quarantinedCount uint64
+	if m.quarantined != nil {
+		for _, resource := range m.quarantined(p.ID) {
+			if _, seen := unavailable[resource]; !seen {
+				quarantinedCount++
+			}
+			unavailable[resource] = struct{}{}
+		}
+	}
+	result.Quarantined = quarantinedCount
 	if uint64(len(unavailable)) >= result.Total {
 		result.Available = 0
 	} else {

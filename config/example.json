@@ -4,6 +4,7 @@
   "journal_path": "var/leases.lcj",
   "offer_seconds": 30,
   "sweep_milliseconds": 250,
+  "quarantine_seconds": 3600,
   "pools": {
     "generation": 3,
     "pools": [

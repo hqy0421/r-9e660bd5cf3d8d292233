@@ -180,13 +180,26 @@ type Snapshot struct {
 	Cursors    map[string]string `json:"cursors"`
 }
 
+// QuarantineBlocker reports whether a resource is currently isolated, for
+// example because a client declined it as conflicting. The pool layer never
+// owns quarantine state or deadlines; it only consults the verdict while
+// choosing a candidate. The callback must be safe for concurrent use.
+type QuarantineBlocker func(poolID, resource string) bool
+
+// QuarantineLister enumerates the resources currently isolated in a pool. It
+// feeds capacity accounting so inventory does not advertise addresses that
+// allocation will refuse.
+type QuarantineLister func(poolID string) []string
+
 type Manager struct {
-	mu         sync.RWMutex
-	generation uint64
-	pools      map[string]*Pool
-	ordered    []*Pool
-	used       map[string]string
-	cursors    map[string]string
+	mu          sync.RWMutex
+	generation  uint64
+	pools       map[string]*Pool
+	ordered     []*Pool
+	used        map[string]string
+	cursors     map[string]string
+	blocked     QuarantineBlocker
+	quarantined QuarantineLister
 }
 
 func NewManager(cfg Config) (*Manager, error) {
@@ -194,30 +207,30 @@ func NewManager(cfg Config) (*Manager, error) {
 		cfg.Generation = 1
 	}
 	m := &Manager{generation: cfg.Generation, pools: map[string]*Pool{}, used: map[string]string{}, cursors: map[string]string{}}
-	for _, raw := range cfg.Pools {
-		p, err := compilePool(raw)
-		if err != nil {
-			return nil, err
-		}
-		if _, exists := m.pools[p.ID]; exists {
-			return nil, fmt.Errorf("pools: duplicate pool %s", p.ID)
-		}
-		m.pools[p.ID] = p
-		m.ordered = append(m.ordered, p)
+	return m, m.replacePools(cfg)
+}
+
+// SetQuarantineBlocker installs the isolation verdict consulted by candidate
+// selection. Passing nil removes the check.
+func (m *Manager) SetQuarantineBlocker(blocker QuarantineBlocker) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.blocked = blocker
+}
+
+// SetQuarantineLister installs the isolation enumeration used by capacity and
+// inventory accounting. Passing nil removes the contribution.
+func (m *Manager) SetQuarantineLister(lister QuarantineLister) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.quarantined = lister
+}
+
+func (m *Manager) isQuarantinedLocked(poolID, resource string) bool {
+	if m.blocked == nil {
+		return false
 	}
-	if len(m.ordered) == 0 {
-		return nil, errors.New("pools: at least one pool is required")
-	}
-	sort.Slice(m.ordered, func(i, j int) bool {
-		if m.ordered[i].Subnet.Bits() != m.ordered[j].Subnet.Bits() {
-			return m.ordered[i].Subnet.Bits() > m.ordered[j].Subnet.Bits()
-		}
-		return m.ordered[i].ID < m.ordered[j].ID
-	})
-	if err := m.validateReservations(); err != nil {
-		return nil, err
-	}
-	return m, nil
+	return m.blocked(poolID, resource)
 }
 
 func (m *Manager) validateReservations() error {
@@ -231,6 +244,77 @@ func (m *Manager) validateReservations() error {
 			owner[key] = identity
 		}
 	}
+	return nil
+}
+
+// replacePools compiles a configuration generation into the manager's pool
+// set. Claims, cursors and the quarantine blocker are retained.
+func (m *Manager) replacePools(cfg Config) error {
+	compiled := map[string]*Pool{}
+	ordered := make([]*Pool, 0, len(cfg.Pools))
+	for _, raw := range cfg.Pools {
+		p, err := compilePool(raw)
+		if err != nil {
+			return err
+		}
+		if _, exists := compiled[p.ID]; exists {
+			return fmt.Errorf("pools: duplicate pool %s", p.ID)
+		}
+		compiled[p.ID] = p
+		ordered = append(ordered, p)
+	}
+	if len(ordered) == 0 {
+		return errors.New("pools: at least one pool is required")
+	}
+	sort.Slice(ordered, func(i, j int) bool {
+		if ordered[i].Subnet.Bits() != ordered[j].Subnet.Bits() {
+			return ordered[i].Subnet.Bits() > ordered[j].Subnet.Bits()
+		}
+		return ordered[i].ID < ordered[j].ID
+	})
+	m.generation = cfg.Generation
+	m.pools = compiled
+	m.ordered = ordered
+	return m.validateReservations()
+}
+
+// Reload swaps in a new pool configuration generation. Existing claims are
+// validated against the new ranges so stale ownership cannot survive a
+// topology change; quarantine records live outside the manager and are
+// unaffected.
+func (m *Manager) Reload(cfg Config) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	next, err := NewManager(cfg)
+	if err != nil {
+		return err
+	}
+	for key, owner := range m.used {
+		parts := strings.SplitN(key, "|", 2)
+		if len(parts) != 2 {
+			return fmt.Errorf("pools: malformed used key %q", key)
+		}
+		p, ok := next.pools[parts[0]]
+		if !ok {
+			return fmt.Errorf("pools: claim %s references pool %s absent from generation %d", key, parts[0], cfg.Generation)
+		}
+		if _, err := p.canonicalResource(parts[1]); err != nil {
+			return fmt.Errorf("pools: claim %s invalid in generation %d: %w", key, cfg.Generation, err)
+		}
+		next.used[key] = owner
+	}
+	for key, cursor := range m.cursors {
+		if _, ok := next.pools[strings.SplitN(key, "|", 2)[0]]; ok {
+			next.cursors[key] = cursor
+		}
+	}
+	next.blocked = m.blocked
+	next.quarantined = m.quarantined
+	m.generation = next.generation
+	m.pools = next.pools
+	m.ordered = next.ordered
+	m.used = next.used
+	m.cursors = next.cursors
 	return nil
 }
 
@@ -319,7 +403,8 @@ func (m *Manager) Candidate(poolID, identity, requested string) (string, error) 
 	}
 	identity = strings.ToLower(strings.TrimSpace(identity))
 	if reserved, ok := p.Reservations[identity]; ok {
-		if _, occupied := m.used[p.ID+"|"+reserved]; !occupied {
+		key := p.ID + "|" + reserved
+		if _, occupied := m.used[key]; !occupied && !m.isQuarantinedLocked(p.ID, reserved) {
 			return reserved, nil
 		}
 	}
@@ -329,7 +414,7 @@ func (m *Manager) Candidate(poolID, identity, requested string) (string, error) 
 			key := p.ID + "|" + resource
 			_, excluded := p.Excluded[resource]
 			_, used := m.used[key]
-			if !excluded && !used && !m.isReservedForOther(p, identity, resource) {
+			if !excluded && !used && !m.isQuarantinedLocked(p.ID, resource) && !m.isReservedForOther(p, identity, resource) {
 				return resource, nil
 			}
 		}
@@ -355,7 +440,7 @@ func (m *Manager) nextAddressLocked(p *Pool, identity string) (string, error) {
 		resource := current.String()
 		_, excluded := p.Excluded[resource]
 		_, used := m.used[p.ID+"|"+resource]
-		if !excluded && !used && !m.isReservedForOther(p, identity, resource) {
+		if !excluded && !used && !m.isQuarantinedLocked(p.ID, resource) && !m.isReservedForOther(p, identity, resource) {
 			m.cursors[p.ID] = resource
 			return resource, nil
 		}
@@ -399,7 +484,7 @@ func (m *Manager) nextPrefixLocked(p *Pool, identity string) (string, error) {
 		resource := netip.PrefixFrom(current, p.DelegatedBits).String()
 		_, excluded := p.Excluded[resource]
 		_, used := m.used[p.ID+"|"+resource]
-		if !excluded && !used && !m.isReservedForOther(p, identity, resource) {
+		if !excluded && !used && !m.isQuarantinedLocked(p.ID, resource) && !m.isReservedForOther(p, identity, resource) {
 			m.cursors[p.ID] = resource
 			return resource, nil
 		}

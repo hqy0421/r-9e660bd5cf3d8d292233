@@ -8,17 +8,19 @@ import (
 	"leasecanvas/internal/journal"
 	"leasecanvas/internal/leases"
 	"leasecanvas/internal/pools"
+	"leasecanvas/internal/quarantine"
 )
 
 type ReplayResult struct {
-	At           time.Time       `json:"at"`
-	BaseSequence uint64          `json:"base_sequence"`
-	LastSequence uint64          `json:"last_sequence"`
-	Applied      int             `json:"applied"`
-	Ignored      int             `json:"ignored"`
-	Leases       leases.Snapshot `json:"leases"`
-	Pools        pools.Snapshot  `json:"pools"`
-	Problems     []string        `json:"problems,omitempty"`
+	At           time.Time           `json:"at"`
+	BaseSequence uint64              `json:"base_sequence"`
+	LastSequence uint64              `json:"last_sequence"`
+	Applied      int                 `json:"applied"`
+	Ignored      int                 `json:"ignored"`
+	Leases       leases.Snapshot     `json:"leases"`
+	Pools        pools.Snapshot      `json:"pools"`
+	Quarantine   quarantine.Snapshot `json:"quarantine"`
+	Problems     []string            `json:"problems,omitempty"`
 }
 
 // ReplayOffline builds the state that would be visible at a chosen wall-clock
@@ -34,12 +36,19 @@ func ReplayOffline(cfg pools.Config, base *journal.Snapshot, events []journal.Ev
 		return ReplayResult{}, err
 	}
 	store := leases.NewStore()
+	q := quarantine.NewRegistry()
+	pm.SetQuarantineBlocker(func(poolID, resource string) bool {
+		return q.IsBlocked(poolID, resource, at)
+	})
 	result := ReplayResult{At: at}
 	if base != nil {
 		if base.Pools.Generation != cfg.Generation {
 			return result, fmt.Errorf("server: snapshot pool generation %d does not match config %d", base.Pools.Generation, cfg.Generation)
 		}
 		if err := store.Restore(base.Leases); err != nil {
+			return result, err
+		}
+		if err := q.Replace(base.Quarantine); err != nil {
 			return result, err
 		}
 		result.BaseSequence = base.LastSequence
@@ -70,6 +79,14 @@ func ReplayOffline(cfg pools.Config, base *journal.Snapshot, events []journal.Ev
 				continue
 			}
 			result.Applied++
+		case journal.QuarantineApplied:
+			if event.Quarantine == nil {
+				result.Problems = append(result.Problems, fmt.Sprintf("event %d has no quarantine record", event.Sequence))
+				continue
+			}
+			if _, _, err := q.Quarantine(*event.Quarantine); err != nil {
+				result.Problems = append(result.Problems, fmt.Sprintf("event %d: %v", event.Sequence, err))
+			}
 		case journal.PoolSnapshot:
 			result.Ignored++
 		default:
@@ -85,6 +102,7 @@ func ReplayOffline(cfg pools.Config, base *journal.Snapshot, events []journal.Ev
 	}
 	result.Leases = store.Snapshot()
 	result.Pools = pm.Snapshot()
+	result.Quarantine = q.Snapshot()
 	sort.Strings(result.Problems)
 	if err := store.CheckInvariants(at); err != nil {
 		result.Problems = append(result.Problems, err.Error())

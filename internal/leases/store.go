@@ -157,6 +157,26 @@ func (s *Store) ByOfferToken(token string) (Lease, bool) {
 	return l.Clone(), ok
 }
 
+// FindDeclined locates the surviving terminal Declined lease for an identity.
+// Terminal leases leave the identity/resource indexes, so a retransmitted
+// decline cannot resolve through ByIdentity; this scan answers it instead.
+// When resource is empty, any declined lease for the identity matches.
+func (s *Store) FindDeclined(identity, resource string) (Lease, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	identity = strings.ToLower(identity)
+	for _, l := range s.byID {
+		if l.State != Declined || strings.ToLower(l.Identity) != identity {
+			continue
+		}
+		if resource != "" && l.Resource != resource {
+			continue
+		}
+		return l.Clone(), true
+	}
+	return Lease{}, false
+}
+
 func (s *Store) NextGeneration(identity string) uint64 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
